@@ -119,12 +119,12 @@ func main() {
 		}
 		if *maxSeconds < 0 {
 			wg.Wait()
-			fmt.Println("No solutions found, incrementing thread index start")
+			_, _ = fmt.Fprintln(os.Stderr, "No solutions found, incrementing thread index start")
 			*threadIndexStart += *threadCount
 		} else {
 			timeLimit := time.Duration(*maxSeconds) * time.Second
 			time.Sleep(timeLimit)
-			fmt.Println("No solution found in", timeLimit)
+			_, _ = fmt.Fprintln(os.Stderr, "No solution found in", timeLimit)
 			break
 		}
 	}
