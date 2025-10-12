@@ -70,7 +70,7 @@ func main() {
 	)
 	err := flag.Parse()
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, err.Error())
+		_, _ = fmt.Fprintln(os.Stderr, err.Error())
 		flag.PrintHelp()
 		os.Exit(3)
 	} else if *wantHelp {
