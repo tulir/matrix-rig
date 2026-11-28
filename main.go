@@ -7,26 +7,20 @@
 package main
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/binary"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
 	"os"
+	"os/signal"
 	"strconv"
-	"sync"
+	"strings"
+	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
-	"go.mau.fi/util/exerrors"
-	"go.mau.fi/util/exgjson"
 	flag "maunium.net/go/mauflag"
-
-	"maunium.net/go/mautrix/crypto/canonicaljson"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -50,152 +44,140 @@ var timestamp = flag.MakeFull("t", "timestamp", "Timestamp of the create event (
 var creator = flag.MakeFull("u", "user_id", "User ID of the room creator", "").String()
 var prefix = flag.MakeFull("p", "prefix", "Prefix for the room ID", "").String()
 var createContent = flag.MakeFull("c", "content", "Create event content", `{"room_version":"12"}`).String()
-var threadCount = flag.MakeFull("k", "threads", "Number of threads to use for bruteforcing", "1").Uint16()
-var threadIndexStart = flag.MakeFull("i", "index-start", "Starting index for thread IDs (useful for running multiple instances)", "0").Uint16()
-var logInterval = flag.MakeFull("l", "log-interval", "How many hashes to check before logging status?", "1000000").Uint32()
-var maxSeconds = flag.MakeFull("m", "max-seconds", "Time limit for the bruteforce in seconds (-1 for unlimited)", "30").Int()
+var deviceIndex = flag.MakeFull("d", "device", "OpenCL device index (-1 automatically prefers a GPU)", "-1").Int()
+var listDevices = flag.MakeFull("", "list-devices", "List OpenCL devices and exit", "false").Bool()
+var batchLimit = flag.MakeFull("b", "batch-size", "Maximum candidates per OpenCL dispatch (batch size adapts to device speed)", "67108864").Uint32()
+var profile = flag.MakeFull("", "profile", "Report OpenCL kernel timing alongside progress", "false").Bool()
+var indexStart = flag.MakeFull("i", "index-start", "Starting value of the upper 16 nonce bits (0-65535)", "0").Uint16()
+var logInterval = flag.MakeFull("l", "log-interval", "Minimum candidates between status updates (at most once per second)", "1000000").Uint32()
+var maxSeconds = flag.MakeFull("m", "max-seconds", "Search time limit in seconds, excluding kernel compilation (-1 for unlimited)", "30").Int()
 var wantHelp, _ = flag.MakeHelpFlag()
 
-const placeholderRandomness = "PLCEHOLD"
-const placeholderSHA256 = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+func main() { os.Exit(run()) }
 
-var base64SHA256Length = base64.RawURLEncoding.EncodedLen(sha256.Size)
-
-const maxPrefixLength = 12 // arbitrarily picked number that is probably already impossible
-
-func main() {
-	flag.SetHelpTitles(
-		"matrix-rig - Vanity Room ID generator for Matrix.",
-		"matrix-rig [-h] [-t timestamp] [-u user_id] [-p prefix] [-c creation_content] [-k threads] [-l log_interval] [-m max_seconds]",
-	)
-	err := flag.Parse()
-	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err.Error())
+func run() int {
+	flag.SetHelpTitles("matrix-rig - Vanity Room ID generator for Matrix using OpenCL.",
+		"matrix-rig [-h] [--list-devices] [--profile] [-d device] [-t timestamp] [-u user_id] [-p prefix] [-c creation_content] [-b batch_size] [-i index_start] [-l log_interval] [-m max_seconds]")
+	if err := flag.Parse(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		flag.PrintHelp()
-		os.Exit(3)
+		return 3
 	} else if *wantHelp {
 		flag.PrintHelp()
-		os.Exit(3)
+		return 0
 	}
-	creatorUserID := id.UserID(*creator)
-	if _, _, err := creatorUserID.Parse(); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "Invalid user ID: %s\n", *creator)
-		os.Exit(4)
-	} else if !json.Valid([]byte(*createContent)) {
-		_, _ = fmt.Fprintf(os.Stderr, "Invalid create event content\n")
-		os.Exit(4)
-	} else if len(*prefix) > maxPrefixLength {
-		_, _ = fmt.Fprintf(os.Stderr, "Prefix too long, must be at most %d characters\n", maxPrefixLength)
-		os.Exit(4)
-	}
-	createContentJSON := json.RawMessage(*createContent)
-	createContentJSON = exerrors.Must(sjson.SetBytes(createContentJSON, exgjson.Path("fi.mau.randomness"), placeholderRandomness))
-	createPDU := &CreatePDU{
-		AuthEvents:     []string{},
-		PrevEvents:     []string{},
-		Depth:          1,
-		Hashes:         nil,
-		OriginServerTS: *timestamp,
-		Sender:         creatorUserID,
-		StateKey:       "",
-		Type:           "m.room.create",
-		Content:        createContentJSON,
-	}
-	pduJSON := exerrors.Must(json.Marshal(createPDU))
-	pduJSON = canonicaljson.CanonicalJSONAssumeValid(pduJSON)
-	createPDU.Hashes = &Hashes{SHA256: placeholderSHA256}
-	pduJSONWithHashField := exerrors.Must(json.Marshal(createPDU))
-	pduJSONWithHashField = canonicaljson.CanonicalJSONAssumeValid(pduJSONWithHashField)
-	var wg sync.WaitGroup
-	for {
-		if int(*threadIndexStart)+int(*threadCount) > math.MaxUint16 {
-			_, _ = fmt.Fprintf(os.Stderr, "Thread index %d + %d exceeds uint16 limit\n", *threadIndexStart, *threadCount)
-			break
+	if !*listDevices {
+		if _, _, err := id.UserID(*creator).Parse(); err != nil {
+			fmt.Fprintln(os.Stderr, "Invalid user ID:", *creator)
+			return 4
 		}
-		wg.Add(int(*threadCount))
-		for i := uint16(0); i < *threadCount; i++ {
-			go doBruteforce(*threadIndexStart+i, bytes.Clone(pduJSON), bytes.Clone(pduJSONWithHashField), []byte(*prefix), *logInterval, wg.Done)
-			time.Sleep(time.Duration(500 / *threadCount) * time.Millisecond)
+		if err := validatePrefix(*prefix); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 4
 		}
-		if *maxSeconds < 0 {
-			wg.Wait()
-			_, _ = fmt.Fprintln(os.Stderr, "No solutions found, incrementing thread index start")
-			*threadIndexStart += *threadCount
-		} else {
-			timeLimit := time.Duration(*maxSeconds) * time.Second
-			time.Sleep(timeLimit)
-			_, _ = fmt.Fprintln(os.Stderr, "No solution found in", timeLimit)
-			break
+		if *batchLimit == 0 || *logInterval == 0 {
+			fmt.Fprintln(os.Stderr, "Batch size and log interval must be greater than zero")
+			return 4
+		}
+		if int64(*maxSeconds) > int64((time.Duration(1<<63-1))/time.Second) {
+			fmt.Fprintln(os.Stderr, "Time limit is too large")
+			return 4
 		}
 	}
-	os.Exit(1)
+	devices, err := listOpenCLDevices()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	if *listDevices {
+		for i, device := range devices {
+			kind := "CPU/other"
+			if device.GPU {
+				kind = "GPU"
+			}
+			availability := ""
+			if !device.Available {
+				availability = " (unavailable or no kernel compiler)"
+			}
+			fmt.Printf("%d: %s — %s [%s]%s\n", i, device.Name, device.Vendor, kind, availability)
+		}
+		return 0
+	}
+	selected, err := selectOpenCLDevice(devices, *deviceIndex)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 4
+	}
+	templates, err := makeEventTemplates(id.UserID(*creator), *timestamp, json.RawMessage(*createContent))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 4
+	}
+	fmt.Fprintf(os.Stderr, "Using OpenCL device %d: %s (%s)\n", selected, devices[selected].Name, devices[selected].Vendor)
+	if !devices[selected].GPU {
+		fmt.Fprintln(os.Stderr, "Selected device is not a GPU; search will use its OpenCL implementation")
+	}
+	fmt.Fprintln(os.Stderr, "Compiling OpenCL kernel...")
+	searcher, err := newOpenCLSearcher(selected, templates, *prefix, *profile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer searcher.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	duration := time.Duration(-1)
+	if *maxSeconds >= 0 {
+		duration = time.Duration(*maxSeconds) * time.Second
+	}
+	started := time.Now()
+	nonce, checked, err := searchNonces(ctx, searcher, uint64(*indexStart)<<32, *batchLimit, duration, uint64(*logInterval), func(checked, next uint64, elapsed time.Duration) {
+		fmt.Fprintf(os.Stderr, "Checked %d candidates in %s (%.2f M candidates/s), next nonce %012x\n", checked, elapsed.Round(time.Millisecond), float64(checked)/elapsed.Seconds()/1e6, next)
+		if *profile {
+			reportOpenCLProfile(searcher.stats, elapsed)
+		}
+	})
+	elapsed := time.Since(started)
+	if *profile && searcher.stats.Batches > 0 {
+		reportOpenCLProfile(searcher.stats, elapsed)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s; checked %d candidates in %s\n", err, checked, elapsed.Round(time.Millisecond))
+		if errors.Is(err, errTimeLimit) || errors.Is(err, errNonceExhausted) || errors.Is(err, context.Canceled) {
+			return 1
+		}
+		return 2
+	}
+	event, eventID := templates.eventForNonce(nonce)
+	if !strings.HasPrefix(eventID, *prefix) {
+		fmt.Fprintln(os.Stderr, "OpenCL result failed CPU verification; refusing to emit an invalid room ID")
+		return 2
+	}
+	roomID := id.RoomID("!" + eventID)
+	fmt.Fprintf(os.Stderr, "Checked %d candidates in %s and found %s (nonce %012x)\n", checked, elapsed.Round(time.Millisecond), roomID, nonce)
+	content := gjson.GetBytes(event, "content").Raw
+	roomVersion := gjson.Get(content, "room_version").Str
+	content, err = sjson.Delete(content, "room_version")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	if _, err = fmt.Fprintln(os.Stdout, string(event)); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"fi.mau.origin_server_ts": *timestamp, "fi.mau.room_id": roomID,
+		"creation_content": json.RawMessage(content), "room_version": roomVersion,
+	}); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	return 0
 }
 
-func doBruteforce(threadID uint16, pduJSON, pduJSONWithHashField, prefix []byte, chunkSize uint32, doneFunc func()) {
-	defer doneFunc()
-	pduRandomIndex := bytes.Index(pduJSON, []byte(placeholderRandomness))
-	pduHashRandomIndex := bytes.Index(pduJSONWithHashField, []byte(placeholderRandomness))
-	pduHashIndex := bytes.Index(pduJSONWithHashField, []byte(placeholderSHA256))
-
-	var i, chunks uint32
-	maxChunks := math.MaxUint32 / chunkSize
-	// 2 byte thread ID + 4 byte counter
-	randomness := make([]byte, 6)
-	binary.BigEndian.PutUint16(randomness[0:2], threadID)
-	unsafeRandomnessUint32 := (*uint32)(unsafe.Pointer(&randomness[2]))
-	randomnessEncodedLength := base64.RawURLEncoding.EncodedLen(len(randomness))
-	if len(placeholderRandomness) != randomnessEncodedLength {
-		panic("Placeholder randomness length mismatch")
-	}
-	pduRandomSlot := pduJSON[pduRandomIndex : pduRandomIndex+randomnessEncodedLength]
-	pduWithHashRandomSlot := pduJSONWithHashField[pduHashRandomIndex : pduHashRandomIndex+randomnessEncodedLength]
-	pduHashSlot := pduJSONWithHashField[pduHashIndex : pduHashIndex+base64SHA256Length]
-
-	hasher := sha256.New()
-	hashContainer := make([]byte, sha256.Size)
-	eventID := make([]byte, base64SHA256Length)
-
-	start := time.Now()
-	lastChunk := start
-	for {
-		i++
-		base64.RawURLEncoding.Encode(pduRandomSlot, randomness)
-		copy(pduWithHashRandomSlot, pduRandomSlot)
-		hasher.Reset()
-		hasher.Write(pduJSON)
-		hasher.Sum(hashContainer[:0])
-		base64.RawStdEncoding.Encode(pduHashSlot, hashContainer)
-		hasher.Reset()
-		hasher.Write(pduJSONWithHashField)
-		hasher.Sum(hashContainer[:0])
-		base64.RawURLEncoding.Encode(eventID, hashContainer)
-		if bytes.HasPrefix(eventID, prefix) {
-			formedRoomID := id.RoomID(fmt.Sprintf("!%s", eventID))
-			_, _ = fmt.Fprintln(os.Stderr, "Thread ID", threadID, "iterated over", chunks*chunkSize+i, "hashes in", time.Since(start).String(), "and found", formedRoomID)
-			fmt.Println(string(pduJSONWithHashField))
-
-			createContentJSON := gjson.GetBytes(pduJSON, "content").Raw
-			roomVersion := gjson.Get(createContentJSON, "room_version").Str
-			createContentJSON = exerrors.Must(sjson.Delete(createContentJSON, "room_version"))
-			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-				"fi.mau.origin_server_ts": *timestamp,
-				"fi.mau.room_id":          formedRoomID,
-				"creation_content":        json.RawMessage(createContentJSON),
-				"room_version":            roomVersion,
-			})
-			os.Exit(0)
-		}
-		if i == chunkSize {
-			dur := time.Since(lastChunk)
-			_, _ = fmt.Fprintln(os.Stderr, "Thread ID", threadID, "checkpoint", chunks, "checked", chunkSize, "hashes,", (dur / time.Duration(chunkSize)).String(), "per hash")
-			i = 0
-			chunks++
-			lastChunk = time.Now()
-			if chunks >= maxChunks {
-				_, _ = fmt.Fprintln(os.Stderr, "Thread ID", threadID, "reached maximum chunks of", maxChunks, "after", time.Since(start).String())
-				break
-			}
-		}
-		*unsafeRandomnessUint32++
-	}
+func reportOpenCLProfile(stats openCLStats, elapsed time.Duration) {
+	fmt.Fprintf(os.Stderr, "OpenCL profile: last batch %d candidates, kernel %s; total kernel time %s / wall time %s (%.1f%%), %d dispatches\n",
+		stats.LastBatch, stats.LastKernelTime.Round(time.Microsecond), stats.KernelTime.Round(time.Millisecond), elapsed.Round(time.Millisecond),
+		100*stats.KernelTime.Seconds()/elapsed.Seconds(), stats.Batches)
 }
