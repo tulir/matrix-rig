@@ -8,14 +8,17 @@ with a small C wrapper for OpenCL.
 
 ## Build
 
-A Go toolchain compatible with `go.mod`, a C compiler, pkg-config and OpenCL
-development files are required. On Debian/Ubuntu:
+Go 1.27 or newer and a C compiler are required. Linux builds also need
+pkg-config and OpenCL development files. On Debian/Ubuntu:
 
 ```sh
 sudo apt-get update
 sudo apt-get install gcc pkg-config ocl-icd-opencl-dev clinfo
 CGO_ENABLED=1 go build -o matrix-rig .
 ```
+
+On macOS, install Xcode Command Line Tools and run the same build command.
+The build uses the system OpenCL framework.
 
 You also need an OpenCL runtime supporting your GPU. The development package
 provides the loader, not a GPU implementation. Check runtime installation and

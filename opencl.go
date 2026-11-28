@@ -2,7 +2,8 @@
 package main
 
 /*
-#cgo pkg-config: OpenCL
+#cgo !darwin pkg-config: OpenCL
+#cgo darwin LDFLAGS: -framework OpenCL
 #include <stdlib.h>
 #include "opencl.h"
 */

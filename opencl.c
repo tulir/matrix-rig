@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 #define CL_TARGET_OPENCL_VERSION 120
+#ifdef __APPLE__
+#define CL_SILENCE_DEPRECATION
+#include <OpenCL/opencl.h>
+#else
 #include <CL/cl.h>
 #include <CL/cl_ext.h>
+#endif
+#ifndef CL_PLATFORM_NOT_FOUND_KHR
+#define CL_PLATFORM_NOT_FOUND_KHR -1001
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
